@@ -51,7 +51,7 @@ small{color:#889}
 <div><label>Kaç video?</label><select id="count"><option>1</option><option>2</option><option>3</option><option>5</option><option>10</option></select></div>
 <div><label>Sesli anlatım</label><select id="vmode"><option value="on">Açık</option><option value="off">Kapalı (sadece altyazı)</option></select></div>
 </div>
-<label>Konu (boşsa Claude seçer)</label>
+<label>Konu (boşsa Gemini seçer)</label>
 <input id="topic" placeholder="örn: Why octopuses have three hearts">
 <label><input id="auto" type="checkbox" style="width:auto"> Bitince otomatik indir</label>
 <small>Anahtarlar sadece bu telefonun tarayıcısında saklanır.</small>
@@ -86,21 +86,39 @@ function status(m,p){$('#status').textContent=m;if(p!=null)$('#bar>div').style.w
 let abort=false, actx=null;
 
 /* ---------- 1) Senaryo (Gemini – ücretsiz katman) ---------- */
-const TEXT_MODELS=['gemini-2.5-flash','gemini-flash-latest','gemini-2.0-flash'];
-const TTS_MODELS=['gemini-3.1-flash-tts-preview','gemini-2.5-flash-preview-tts','gemini-2.5-flash-tts'];
-const GURL=(m,k)=>`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent?key=${encodeURIComponent(k)}`;
-async function gcall(models,key,body){
-  let last='';
+const FALLBACK={text:['gemini-3.8-flash','gemini-flash-latest','gemini-2.5-flash'],tts:['gemini-3.1-flash-tts-preview','gemini-2.5-flash-preview-tts']};
+const BASE='https://generativelanguage.googleapis.com/v1beta/';
+let MODELS_CACHE=null;
+async function listModels(key){
+  if(MODELS_CACHE)return MODELS_CACHE;
+  try{const r=await fetch(BASE+'models?pageSize=200&key='+encodeURIComponent(key));
+    if(r.ok){const j=await r.json();MODELS_CACHE=(j.models||[]).filter(m=>(m.supportedGenerationMethods||[]).includes('generateContent')).map(m=>m.name.replace('models/',''))}}catch(e){}
+  return MODELS_CACHE||(MODELS_CACHE=[]);
+}
+const ver=n=>{const m=n.match(/gemini-(\d+(?:\.\d+)?)/);return m?parseFloat(m[1]):0};
+function pickModels(all,kind){
+  const bad=/(image|live|audio|embed|robotics|computer|vision|learnlm|gemma|native)/;
+  const c=kind==='tts'?all.filter(n=>/tts/.test(n)):all.filter(n=>/flash/.test(n)&&!/tts/.test(n)&&!bad.test(n));
+  c.sort((x,y)=>(/lite/.test(x)-/lite/.test(y))||(ver(y)-ver(x)));
+  return[...new Set([...c.slice(0,5),...FALLBACK[kind]])];
+}
+async function gcall(kind,key,body){
+  const models=pickModels(await listModels(key),kind),errs=[];
   for(const m of models){
     for(let a=0;a<2;a++){
-      let r;try{r=await fetch(GURL(m,key),{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)})}catch(e){last='Ağ hatası: '+e.message;break}
+      let r;
+      try{
+        r=await fetch(BASE+'models/'+m+':generateContent?key='+encodeURIComponent(key),{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
+        if(r.status===401)r=await fetch(BASE+'models/'+m+':generateContent',{method:'POST',headers:{'content-type':'application/json','x-goog-api-key':key},body:JSON.stringify(body)});
+      }catch(e){errs.push(m+': ağ hatası');break}
       if(r.ok)return r.json();
-      last=m+' → '+r.status+' '+(await r.text()).slice(0,160);
+      const t=await r.text();let msg=t;try{msg=JSON.parse(t).error.message}catch(e){}
+      errs.push(m+' → '+r.status+' '+msg.slice(0,90));
       if(r.status>=500&&a===0){await sleep(1500);continue}
       break;
     }
   }
-  throw new Error(last);
+  throw new Error(errs.slice(-3).join(' | '));
 }
 async function genScript(topic,key){
   const hist=store.get('hist',[]).slice(-60);
@@ -125,7 +143,7 @@ Rules:
 
 Return ONLY JSON:
 {"topic":"...","title":"<=60 chars, curiosity-driven","description":"1-2 sentences + a call to follow","hashtags":["..."],"mood":"minor" or "lydian","scenes":[{"narration":"...","keyword":"...","visual":"...","emphasis":["..."],"palette":"..."}]}`;
-  const j=await gcall(TEXT_MODELS,key,{contents:[{parts:[{text:prompt}]}],generationConfig:{responseMimeType:'application/json',temperature:1}});
+  const j=await gcall('text',key,{contents:[{parts:[{text:prompt}]}],generationConfig:{responseMimeType:'application/json',temperature:1}});
   const txt=(j.candidates?.[0]?.content?.parts||[]).map(p=>p.text||'').join('');
   let d;try{d=JSON.parse(txt)}catch(e){d=JSON.parse(txt.match(/\{[\s\S]*\}/)[0])}
   if(!d.scenes||d.scenes.length<4)throw new Error('Senaryo bozuk geldi, tekrar dene');
@@ -136,7 +154,7 @@ Return ONLY JSON:
 
 /* ---------- 2) Seslendirme (Gemini TTS – tek istek, tüm anlatım) ---------- */
 async function geminiTTS(text,key,voice){
-  const j=await gcall(TTS_MODELS,key,{contents:[{parts:[{text:'Say in an energetic, curious documentary-narrator voice, with a short natural pause after every sentence:\n'+text}]}],
+  const j=await gcall('tts',key,{contents:[{parts:[{text:'Say in an energetic, curious documentary-narrator voice, with a short natural pause after every sentence:\n'+text}]}],
     generationConfig:{responseModalities:['AUDIO'],speechConfig:{voiceConfig:{prebuiltVoiceConfig:{voiceName:voice}}}}});
   const part=(j.candidates?.[0]?.content?.parts||[]).find(p=>p.inlineData);
   if(!part)throw new Error('Ses verisi gelmedi');
